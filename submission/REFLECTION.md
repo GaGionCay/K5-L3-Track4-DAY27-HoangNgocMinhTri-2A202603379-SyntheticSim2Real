@@ -2,8 +2,13 @@
 
 ## 1. Khai báo sử dụng công cụ AI
 
-- Công cụ đã dùng (ghi `Không sử dụng` nếu tự làm hoàn toàn): Claude Code (mô hình Claude Sonnet 5.5) chạy trong VS Code.
-- Mục đích sử dụng (giải thích khái niệm, gợi ý cú pháp NumPy, rà lỗi test...): quét repo và lập kế hoạch từng checkpoint; viết mã cho các hàm trong `starter/` (CP1 đến CP5, kể cả sửa 4 lỗi `B1`–`B4`) và thử thách mở `build_v2_recipe`; viết hai script mở rộng `stretch/tune_trust.py` (ST1) và `stretch/hard_mining.py` (ST2); chạy pytest, `run.py all`, `evaluate.py`; soạn bản nháp 5 dự đoán ở CP0 và các mục số liệu trong `submission/REPORT.md` và `submission/STRETCH.md` từ kết quả chạy thật. Tôi chịu trách nhiệm đọc lại và giải thích được mọi dòng mã cùng số liệu nếu được gọi vấn đáp.
+- Công cụ đã dùng (ghi `Không sử dụng` nếu tự làm hoàn toàn): **Claude Code** (mô hình Claude Sonnet 5.5) chạy trong VS Code. Đây là một tác tử lập trình có thể đọc repo, sửa tệp và chạy lệnh, không chỉ là trợ lý hỏi đáp. Phần lớn mã và văn bản trong bài nộp do Claude Code viết theo yêu cầu của tôi.
+- Mục đích sử dụng (giải thích khái niệm, gợi ý cú pháp NumPy, rà lỗi test...): Claude Code đã hỗ trợ các việc sau.
+  - **Cài đặt mã:** quét repo và lập kế hoạch từng checkpoint; viết mã cho các hàm trong `starter/*.py` (CP1 đến CP5, kể cả sửa 4 lỗi `B1`–`B4`) và thử thách mở `build_v2_recipe`.
+  - **Script mở rộng:** viết `stretch/tune_trust.py` (ST1) và `stretch/hard_mining.py` (ST2).
+  - **Soạn văn bản:** soạn và cập nhật `submission/REPORT.md` (kể cả bản nháp 5 dự đoán ở CP0), `submission/STRETCH.md` và `submission/REFLECTION.md` từ kết quả chạy thật trong `results/*.json`.
+  - **Chạy lệnh:** chạy các lệnh CLI và kiểm thử (`pytest`, `python run.py all`, `check`, `submit-check`, `python evaluate.py`, `git`), kể cả các lượt chạy thử trên `P1`, `P2` và các giá trị MSHV khác.
+- Vai trò của tôi: tôi giao việc, xem lại kết quả đầu ra và các con số do công cụ báo, và chịu trách nhiệm về bài nộp. Tôi phải hiểu và tự giải thích được phương pháp, các số liệu trong báo cáo và từng hàm trong `starter/` khi giảng viên gọi vấn đáp; việc công cụ viết mã không thay thế trách nhiệm này.
 
 ## 2. Kiểm chứng độc lập
 
