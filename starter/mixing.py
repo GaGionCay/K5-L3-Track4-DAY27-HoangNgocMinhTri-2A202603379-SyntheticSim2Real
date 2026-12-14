@@ -173,6 +173,58 @@ def calibrate_decision_threshold(
     return best
 
 
+# --- Hằng số và hàm phụ trợ riêng cho build_v2_recipe -------------------------------------------
+_V2_ALPHAS = (0.0, 0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.65)
+_V2_L2 = 10.0
+_V2_DAY_MARGIN = 0.015  # chừa biên an toàn so với mức sụt F1 ban ngày 0.025 mà bộ chấm cho phép
+
+
+def _binary_f1(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    tp = int(np.sum((y_true == 1) & (y_pred == 1)))
+    fp = int(np.sum((y_true == 0) & (y_pred == 1)))
+    fn = int(np.sum((y_true == 1) & (y_pred == 0)))
+    prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    return 2.0 * prec * rec / (prec + rec) if (prec + rec) > 0 else 0.0
+
+
+def _logit(p: np.ndarray) -> np.ndarray:
+    p = np.clip(p, 1e-6, 1.0 - 1e-6)
+    return np.log(p / (1.0 - p))
+
+
+def _sigmoid(z: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(z, -35.0, 35.0)))
+
+
+def _choose_trust_thresholds(gen_pack: dict, label_trust) -> tuple[float, float]:
+    """Chọn (min_iou, min_score) từ tập kiểm tay: ngưỡng trung vị trong vùng đạt clean_precision >= 0.98."""
+    default = (0.60, 0.55)
+    audit_mask, audit_clean = gen_pack.get("audit_mask"), gen_pack.get("audit_is_clean")
+    if audit_mask is None or audit_clean is None or int(np.sum(audit_mask)) == 0:
+        return default
+    grid = np.round(np.arange(0.30, 0.80 + 1e-9, 0.05), 2)
+    feasible, fallback = [], []
+    for min_iou in grid:
+        for min_score in grid:
+            keep, rep = label_trust.filter_label_trust(gen_pack, float(min_iou), float(min_score), 0)
+            q = label_trust.audit_filter_quality(keep, audit_mask, audit_clean)
+            prec = q["clean_precision_kept"] if q["kept_in_audit"] > 0 else 0.0
+            fallback.append((prec, rep["kept"], float(min_iou), float(min_score)))
+            if q["kept_in_audit"] > 0 and prec >= 0.98:
+                feasible.append((float(min_iou), float(min_score), rep["kept"]))
+    if not feasible:
+        best = max(fallback, key=lambda r: (r[0], r[1]))
+        return best[2], best[3]
+    mid = (float(np.median([f[0] for f in feasible])), float(np.median([f[1] for f in feasible])))
+    keep, _ = label_trust.filter_label_trust(gen_pack, mid[0], mid[1], 0)
+    q = label_trust.audit_filter_quality(keep, audit_mask, audit_clean)
+    if q["kept_in_audit"] > 0 and q["clean_precision_kept"] >= 0.98:
+        return mid
+    loosest = max(feasible, key=lambda r: r[2])
+    return loosest[0], loosest[1]
+
+
 def build_v2_recipe(
     real_train_X: np.ndarray,
     real_train_y: np.ndarray,
@@ -204,4 +256,95 @@ def build_v2_recipe(
         - Bảo vệ `day_clear` F1 không tụt quá ngưỡng,
         - Giữ sai số hiệu chuẩn `ECE` thấp (không đoán quá tự tin sai lệch).
     """
-    raise NotImplementedError("TODO CP5: build_v2_recipe")
+    from lib.model import train_detector_head
+    from . import curation, label_trust, sim_adapt
+
+    Xtr = np.asarray(real_train_X, dtype=float)
+    ytr = np.asarray(real_train_y).astype(int).ravel()
+    Xva = np.asarray(real_val_X, dtype=float)
+    yva = np.asarray(real_val_y).astype(int).ravel()
+    slva = np.asarray(real_val_slices).ravel()
+    l2 = _V2_L2
+
+    # 1. Làm sạch dữ liệu AI sinh: ngưỡng Label Trust suy ra từ tập kiểm tay, rồi khử rò rỉ val + khử trùng
+    min_iou, min_score = _choose_trust_thresholds(gen_pack, label_trust)
+    keep, _ = label_trust.filter_label_trust(gen_pack, min_iou=min_iou, min_score=min_score, max_ghosts=0)
+    keep, _ = curation.dedup_and_decontaminate(gen_pack["emb"], keep, Xva, dup_thresh=0.95, leak_thresh=0.95)
+    parts_X = [np.asarray(gen_pack["emb"], dtype=float)[keep]]
+    parts_y = [np.asarray(gen_pack["label"]).astype(int)[keep]]
+
+    # 2. Sim: bỏ NaN/Inf rồi gai nhiễu theo thang riêng của từng kênh, đo gap từ log thật và áp Targeted DR
+    unl = np.asarray(real_unlabeled_nr, dtype=float)
+    sX, sy, _ = sim_adapt.sanitize_sim_pool(sim_embs, sim_labels, max_abs=np.inf)
+    if len(sX) >= 10:
+        med = np.median(sX, axis=0)
+        sig = np.maximum(1.4826 * np.median(np.abs(sX - med), axis=0), 1e-6)
+        ok = (np.abs(sX - med) / sig).max(axis=1) <= 8.0
+        sX, sy = sX[ok], sy[ok]
+    if len(sX) > 0 and unl.ndim == 2 and len(unl) > 0:
+        gap = sim_adapt.estimate_real_gap(sX, unl)
+        parts_X.append(sim_adapt.apply_targeted_dr(sX, gap, seed=12))
+        parts_y.append(np.asarray(sy).astype(int))
+    synth_X = np.vstack([p for p in parts_X if len(p)]) if any(len(p) for p in parts_X) else np.zeros((0, Xtr.shape[1]))
+    synth_y = np.concatenate([p for p in parts_y if len(p)]) if len(synth_X) else np.zeros(0, dtype=int)
+    alphas = _V2_ALPHAS if len(synth_y) > 0 else (0.0,)
+
+    # 3. Chọn alpha, ngưỡng và hiệu chuẩn bằng dự đoán ngoài-mẫu (out-of-fold) trên tập kiểm định thật.
+    #    Mỗi fold huấn luyện trên real_train + các fold còn lại của real_val + dữ liệu tổng hợp.
+    #    Fold chia theo khối 6 khung liên tiếp (một cảnh) để hạn chế rò rỉ cảnh giữa train/val của fold.
+    nr, dc = slva == 3, slva == 0
+    base = train_detector_head(Xtr, ytr)
+    base_dc_f1 = _binary_f1(yva[dc], (base.predict_proba(Xva[dc]) >= 0.5).astype(int))
+    fold = (np.arange(len(yva)) // 6) % 5
+    n_fold = int(fold.max()) + 1 if len(fold) else 1
+    grid = np.round(np.arange(0.15, 0.85 + 1e-9, 0.05), 2)
+
+    def _oof_probs(alpha: float) -> np.ndarray:
+        probs = np.zeros(len(yva))
+        for k in range(n_fold):
+            te = fold == k
+            Xm, ym, wm = make_same_budget_mix(
+                np.vstack([Xtr, Xva[~te]]), np.concatenate([ytr, yva[~te]]), synth_X, synth_y, alpha
+            )
+            probs[te] = train_detector_head(Xm, ym, wm, l2_reg=l2).predict_proba(Xva[te])
+        return probs
+
+    best = None
+    for alpha in alphas:
+        z = _logit(_oof_probs(alpha))
+        slope, icpt = 1.0, 0.0
+        if len(np.unique(yva)) == 2:
+            pm = train_detector_head(z[:, None], yva, l2_reg=1e-3)
+            if float(pm.w[0]) > 0.05:
+                slope, icpt = float(pm.w[0]), float(pm.b)
+        pc = _sigmoid(slope * z + icpt)
+        ece = expected_calibration_error(yva, pc)
+        objs = np.zeros(len(grid))
+        for j, th in enumerate(grid):
+            pred = (pc >= th).astype(int)
+            nr_f1 = _binary_f1(yva[nr], pred[nr])
+            dc_f1 = _binary_f1(yva[dc], pred[dc])
+            objs[j] = (
+                float(np.clip((nr_f1 - 0.55) / 0.38, 0.0, 1.0)) + 0.1 * nr_f1
+                - 12.0 * max(0.0, (base_dc_f1 - _V2_DAY_MARGIN) - dc_f1)
+                - 0.3 * max(0.0, base_dc_f1 - dc_f1)
+                - 5.0 * max(0.0, ece - 0.05)
+            )
+        pad = np.concatenate([[objs[0]], objs, [objs[-1]]])
+        smooth = (pad[:-2] + pad[1:-1] + pad[2:]) / 3.0  # làm mượt theo ngưỡng để tránh chọn đỉnh may rủi
+        j = int(np.argmax(smooth - 1e-6 * np.abs(grid - 0.5)))
+        cand = {"alpha": float(alpha), "obj": float(smooth[j]), "threshold": float(grid[j]), "slope": slope, "icpt": icpt}
+        # alpha tăng dần: chỉ đổi khi vượt rõ rệt, hoà thì giữ alpha nhỏ hơn
+        if best is None or cand["obj"] > best["obj"] + 0.004:
+            best = cand
+
+    # 4. Huấn luyện bản cuối trên toàn bộ dữ liệu thật + tổng hợp tại alpha*, gộp phép hiệu chuẩn vào (w, b)
+    Xm, ym, wm = make_same_budget_mix(
+        np.vstack([Xtr, Xva]), np.concatenate([ytr, yva]), synth_X, synth_y, best["alpha"]
+    )
+    head = train_detector_head(Xm, ym, wm, l2_reg=l2)
+    return {
+        "w": np.asarray(best["slope"] * head.w, dtype=float).ravel(),
+        "b": float(best["slope"] * head.b + best["icpt"]),
+        "threshold": float(best["threshold"]),
+    }
